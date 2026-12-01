@@ -46,7 +46,7 @@ export default function App() {
   const [shelf, setShelf] = useState<BookMeta[]>()
   const [chapter, setChapter] = useState<number>()
   // 页面上显示的章节内容。换章时旧内容保留到新内容读出来,再一次性替换(同时换标题),中间没有空白或错位
-  const [content, setContent] = useState<{ chapter: number; items: ChapterItem[]; land: 'start' | 'end' }>()
+  const [content, setContent] = useState<{ chapter: number; items: ChapterItem[]; land: 'start' | 'end'; resume?: number }>()
   const [activeIndex, setActiveIndex] = useState<number>()
   const [word, setWord] = useState<WordClick | null>(null)
   const [chaptersOpen, setChaptersOpen] = useState(false)
@@ -58,6 +58,8 @@ export default function App() {
   // 往上翻到上一章时落在它的末尾,其余情况落在开头
   const landAt = useRef<'start' | 'end'>('start')
   const revealPending = useRef(false)
+  // 屏幕顶部的那一句(章内序号),打开书时从存下的进度恢复
+  const topSentence = useRef(0)
   const reveal = useCallback(() => {
     if (!revealPending.current) return
     revealPending.current = false
@@ -75,11 +77,19 @@ export default function App() {
   const refreshShelf = useCallback(() => void listBooks().then(setShelf), [])
   useEffect(refreshShelf, [refreshShelf])
 
+  const persistProgress = useCallback(
+    (chapterIndex: number) => {
+      if (!book || !meta) return
+      const position = book.chapters.findIndex((c) => c.index === chapterIndex)
+      void saveProgress(meta.id, { chapter: chapterIndex, sentence: topSentence.current, fraction: position / book.chapters.length })
+    },
+    [book, meta],
+  )
+
+  // 换章时记下新章节(从开头读起)
   useEffect(() => {
-    if (!book || !meta || chapter === undefined) return
-    const position = book.chapters.findIndex((c) => c.index === chapter)
-    void saveProgress(meta.id, { chapter, sentence: activeIndex ?? 0, fraction: position / book.chapters.length })
-  }, [book, meta, chapter, activeIndex])
+    if (chapter !== undefined) persistProgress(chapter)
+  }, [chapter, persistProgress])
 
   useEffect(() => {
     if (!book || chapter === undefined) return
@@ -88,7 +98,8 @@ export default function App() {
       async (loaded) => {
         await fadedOut.current
         if (cancelled) return
-        setContent({ chapter, items: loaded, land: landAt.current })
+        const resume = topSentence.current > 0 ? sentenceIndexes(loaded).indexOf(topSentence.current) : -1
+        setContent({ chapter, items: loaded, land: landAt.current, resume: resume > 0 ? resume : undefined })
         // 此时新内容刚挂载、还是透明的:等虚拟列表把第一批句子渲染出来(分词、排版都在这一步)再淡入,
         // 这样同步计算造成的卡顿发生在看不见的时候,淡入本身是顺滑的。没有句子可渲染(空章节)或迟迟没有回报时,不能一直透明
         revealPending.current = true
@@ -103,13 +114,14 @@ export default function App() {
 
   // 新章节内容换上(此时还是透明的)的同时回到顶部;落在末尾时由虚拟列表定位到最后一句
   useLayoutEffect(() => {
-    if (content?.land !== 'end') window.scrollTo(0, 0)
+    if (content?.land !== 'end' && content?.resume === undefined) window.scrollTo(0, 0)
   }, [content])
 
   const selectChapter = (index: number | undefined, land: 'start' | 'end' = 'start') => {
     setChaptersOpen(false)
     if (index === chapter) return // 还是这一章,什么都不用换
     landAt.current = land
+    topSentence.current = 0
     setActiveIndex(undefined)
     setTranslated(new Set())
     setChapter(index)
@@ -129,6 +141,7 @@ export default function App() {
       setMeta(saved)
       if (saved.progress && loaded.chapters.some((c) => c.index === saved.progress?.chapter)) {
         selectChapter(saved.progress.chapter)
+        topSentence.current = saved.progress.sentence
         return
       }
       // 默认选中第一个有正文的章节,跳过封面等只有图片的页面
@@ -174,6 +187,39 @@ export default function App() {
   const sentenceTexts = useMemo(() => sentences.map((s) => s.text), [sentences])
   // 每一项对应的句子序号;插图不占序号,翻译的上下文也只取相邻的句子
   const sentenceAt = useMemo(() => sentenceIndexes(items), [items])
+  // 章内位置:跟踪屏幕顶部的那一句,停下滚动后再写入
+  useEffect(() => {
+    if (!content || !visible) return
+    let frame = 0
+    let timer: number | undefined
+    const track = () => {
+      frame = 0
+      const top = document.querySelector('header')?.getBoundingClientRect().bottom ?? 0
+      for (const el of document.querySelectorAll<HTMLElement>('[data-item-index]')) {
+        if (el.getBoundingClientRect().bottom <= top + 1) continue
+        const n = Number(el.dataset.itemIndex)
+        topSentence.current = sentenceAt.slice(n).find((i) => i >= 0) ?? Math.max(0, sentenceAt.filter((i) => i >= 0).length - 1)
+        return
+      }
+    }
+    const onScroll = () => {
+      if (!frame) frame = requestAnimationFrame(track)
+      clearTimeout(timer)
+      timer = window.setTimeout(() => {
+        timer = undefined
+        persistProgress(content.chapter)
+      }, 400)
+    }
+    window.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      window.removeEventListener('scroll', onScroll)
+      cancelAnimationFrame(frame)
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        persistProgress(content.chapter)
+      }
+    }
+  }, [content, visible, sentenceAt, persistProgress])
   const openLlm = useCallback(() => setLlmOpen(true), [])
   const onWord = useCallback((click: WordClick) => setWord(click), [])
   const onSelect = useCallback((i: number) => setActiveIndex(i), [])
@@ -292,7 +338,13 @@ export default function App() {
                 <Virtuoso
                   key={content.chapter}
                   useWindowScroll
-                  initialTopMostItemIndex={content.land === 'end' && items.length > 0 ? { index: items.length - 1, align: 'end' } : undefined}
+                  initialTopMostItemIndex={
+                    content.resume !== undefined
+                      ? { index: content.resume, align: 'start', offset: -(document.querySelector('header')?.offsetHeight ?? 60) }
+                      : content.land === 'end' && items.length > 0
+                        ? { index: items.length - 1, align: 'end' }
+                        : undefined
+                  }
                   data={items}
                   increaseViewportBy={{ top: 800, bottom: 800 }}
                   computeItemKey={(n) => `${content.chapter}-${n}`}
