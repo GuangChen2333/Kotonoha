@@ -29,11 +29,19 @@ jobs:
         if: env.SKIP != 'true'
         uses: actions/checkout@v4
 
+      - name: Set up pnpm
+        if: env.SKIP != 'true'
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.11.2
+          run_install: false
+
       - name: Set up Node
         if: env.SKIP != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: pnpm
 
       - name: Check for a new JMdict release
         if: env.SKIP != 'true'
@@ -59,6 +67,11 @@ jobs:
             meta.jmdictSimplified = process.env.LATEST
             fs.writeFileSync("dict-version.meta.json", JSON.stringify(meta, null, 2) + "\n")
           '
+
+      # 构建脚本会 import src/dict 下的源码,依赖(wanakana 等)得先装好
+      - name: Install dependencies
+        if: env.SKIP != 'true'
+        run: pnpm install --frozen-lockfile
 
       # 先在这里试着构建一遍新词典:格式变了导致构建失败时,在提交、打 tag 之前就报错,main 保持干净、下次还会重试
       - name: Verify the new dictionary builds
